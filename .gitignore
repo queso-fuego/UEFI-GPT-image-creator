@@ -5,6 +5,7 @@ write_gpt*
 *.inf
 *.INF
 *.vhd
+*.iso
 *.txt
 *.TXT
 kernel*

@@ -23,6 +23,20 @@ The purpose of this is to e.g. find a kernel or other files more easily within a
 
 A valid OVMF file for qemu is included as `bios64.bin`. Use it with qemu as `-bios bios64.bin`.
 
+### Hybrid ISO images
+With `-cd --iso`, the image is written as a hybrid ISO 9660 image (default name `test.iso`).
+The GPT, ESP, and data partition are unchanged; ISO 9660 volume descriptors and an El Torito boot catalog are added in the unused space between the GPT table and the ESP.
+The El Torito boot entry (platform ID 0xEF, EFI) points directly to the FAT32 ESP, so the same file boots as optical media (CD/DVD/ISO) and as a GPT disk (e.g. written to a USB drive).
+The ESP and data partition are also visible as files `ESP.IMG` and `DATA.IMG` in the ISO 9660 filesystem.
+NOTE: `--iso` and `--vhd` can *not* be used together.
+
+ISO 9660 and El Torito structures use 2048 byte sectors, separate from the `-l` LBA size for the GPT and FAT32 ESP sector sizes.
+Firmware reads the ESP through El Torito regardless of its FAT sector size, so any LBA size boots as optical media.
+With `-l 2048` (and `-es 129` or larger), the GPT and ESP sectors also match native CD/DVD sectors, so firmware can find the ESP through the GPT as well.
+However, USB drives usually use 512 byte sectors, and the GPT of a `-l 2048` image will not be found (OVMF still boots through El Torito, but other firmware may not). Use the default 512 byte LBAs if the image will be written to a USB drive.
+
+To boot as a CD-ROM in qemu, use e.g. `-drive file=test.iso,media=cdrom,format=raw` or `-cdrom test.iso` in place of the hard disk drive.
+
 `qemu.bat`/`qemu.sh` is included as an example to run the EFI application in the image through emulation; change the drive, bios, and any other parms as needed.
 
 Scripts are provided, assuming packages are installed, to mount and unmount an image file on linux and windows. 
@@ -70,9 +84,15 @@ options:
                        size is 1 MiB 
 -es --esp-size         Set the size of the EFI System Partition in MiB
 -h  --help             Print this help text
--i  --image-name       Set the image name. Default name is 'test.hdd'
--l  --lba-size         Set the lba (sector) size in bytes; This is 
-                       experimental, as tools are lacking for proper testing.
+-i  --image-name       Set the image name. Default name is 'test.hdd', or
+                       'test.iso' if using --iso
+-cd --iso              Create a hybrid ISO image. Adds ISO 9660 & El Torito
+                       (UEFI) boot structures pointing to the ESP. The image
+                       is bootable as a CD/DVD, and as a GPT disk e.g. when 
+                       written to a USB. With LBA size 2048, the GPT & ESP sectors 
+                       match CD/DVD sectors.
+                       The image name will have a .iso suffix.
+-l  --lba-size         Set the lba (sector) size in bytes. 
                        Valid sizes: 512/1024/2048/4096 
 -v  --vhd              Create a fixed vhd footer and add it to the end of the 
                        disk image. The image name will have a .vhd suffix.

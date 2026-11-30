@@ -13,12 +13,19 @@ qemu-system-x86_64 \
 -rtc base=localtime \
 -net none
 
-# For testing other drive physical/logical sizes. Although this did not work for me for lba size > 512
+# For testing other drive physical/logical sizes; set the block sizes to match the
+#   image's lba size (-l), e.g. for an image made with '-l 4096 -es 257'
 #qemu-system-x86_64 \
 #-bios bios64.bin \
 #-vga std \
-#-boot d -device virtio-scsi-pci,id=scsi1,bus=pci.0 \
-#-drive file=test.img,if=none,id=drive-virtio-disk1 \
-#-device scsi-hd,bus=scsi1.0,drive=drive-virtio-disk1,id=virtio-scsi-pci,physical_block_size=1024,logical_block_size=1024 \
+#-drive file=test.hdd,format=raw,if=none,id=disk1 \
+#-device virtio-blk-pci,drive=disk1,physical_block_size=4096,logical_block_size=4096 \
+#-net none
+
+# For booting a hybrid ISO image (made with --iso) as a CD/DVD
+#qemu-system-x86_64 \
+#-bios bios64.bin \
+#-vga std \
+#-cdrom test.iso \
 #-net none
 

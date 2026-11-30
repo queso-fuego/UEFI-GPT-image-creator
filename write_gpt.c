@@ -151,7 +151,7 @@ typedef enum {
     TYPE_FILE,  // Regular file
 } File_Type;
 
-// Common Virtual Hard Disk Footer, for a "fixed" vhd
+// Common Virtual Hard Disk Footer, for a "fixed" vhd.
 // All fields are in network byte order (Big Endian),
 //   since I'm lazy or otherwise a bad programmer,
 //   we'll use byte arrays here
@@ -174,6 +174,105 @@ typedef struct {
     uint8_t reserved[427];
 } __attribute__ ((packed)) Vhd;
 
+// ISO 9660 "both-endian" values: little endian followed by big endian
+typedef struct {
+    uint16_t le;
+    uint16_t be;
+} __attribute__ ((packed)) Both_Endian_16;
+
+typedef struct {
+    uint32_t le;
+    uint32_t be;
+} __attribute__ ((packed)) Both_Endian_32;
+
+// ISO 9660 Directory Record, not including variable length file identifier
+//   that directly follows it
+typedef struct {
+    uint8_t length;                 // Length of this record incl. file identifier
+    uint8_t ext_attr_length;
+    Both_Endian_32 extent_lba;      // In 2048 byte ISO sectors
+    Both_Endian_32 data_length;     // In bytes
+    uint8_t date[7];                // Years since 1900, month, day, hour, min, sec, GMT offset
+    uint8_t flags;                  // 0x02 = directory
+    uint8_t file_unit_size;
+    uint8_t interleave_gap;
+    Both_Endian_16 volume_seq_number;
+    uint8_t file_id_length;
+} __attribute__ ((packed)) Iso_Dir_Record;
+
+// ISO 9660 Primary Volume Descriptor
+typedef struct {
+    uint8_t type;                   // 1 = Primary Volume Descriptor
+    char id[5];                     // "CD001"
+    uint8_t version;                // 1
+    uint8_t unused_1;
+    char system_id[32];
+    char volume_id[32];
+    uint8_t unused_2[8];
+    Both_Endian_32 volume_space_size;   // In 2048 byte ISO sectors
+    uint8_t unused_3[32];
+    Both_Endian_16 volume_set_size;
+    Both_Endian_16 volume_seq_number;
+    Both_Endian_16 logical_block_size;
+    Both_Endian_32 path_table_size;
+    uint32_t l_path_table_lba;      // Little endian
+    uint32_t opt_l_path_table_lba;
+    uint32_t m_path_table_lba;      // Big endian
+    uint32_t opt_m_path_table_lba;
+    Iso_Dir_Record root_dir_record;
+    uint8_t root_dir_id;            // 0x00
+    char volume_set_id[128];
+    char publisher_id[128];
+    char data_preparer_id[128];
+    char application_id[128];
+    char copyright_file_id[37];
+    char abstract_file_id[37];
+    char bibliographic_file_id[37];
+    char creation_date[17];         // "YYYYMMDDHHMMSScc" + binary GMT offset
+    char modification_date[17];
+    char expiration_date[17];
+    char effective_date[17];
+    uint8_t file_structure_version; // 1
+    uint8_t unused_4;
+    uint8_t application_use[512];
+    uint8_t reserved[653];
+} __attribute__ ((packed)) Iso_Primary_Volume_Descriptor;
+
+// El Torito Boot Record Volume Descriptor
+typedef struct {
+    uint8_t type;                   // 0 = Boot Record
+    char id[5];                     // "CD001"
+    uint8_t version;                // 1
+    char boot_system_id[32];        // "EL TORITO SPECIFICATION", 0 padded
+    uint8_t boot_id[32];
+    uint32_t boot_catalog_lba;      // In 2048 byte ISO sectors
+    uint8_t unused[1973];
+} __attribute__ ((packed)) El_Torito_Boot_Record;
+
+// El Torito Boot Catalog Validation Entry
+typedef struct {
+    uint8_t header_id;              // 1
+    uint8_t platform_id;            // 0xEF = EFI
+    uint16_t reserved;
+    char id_string[24];
+    uint16_t checksum;              // All 16 bit words in this entry must sum to 0
+    uint8_t key_55;                 // 0x55
+    uint8_t key_AA;                 // 0xAA
+} __attribute__ ((packed)) El_Torito_Validation_Entry;
+
+// El Torito Boot Catalog Initial/Default Entry
+typedef struct {
+    uint8_t boot_indicator;         // 0x88 = bootable
+    uint8_t media_type;             // 0 = no emulation
+    uint16_t load_segment;
+    uint8_t system_type;
+    uint8_t unused_1;
+    uint16_t sector_count;          // In 512 byte "virtual" sectors
+    uint32_t load_rba;              // In 2048 byte ISO sectors
+    uint8_t unused_2[20];
+} __attribute__ ((packed)) El_Torito_Section_Entry;
+
+
 // Internal Options object for commandline args
 typedef struct {
     char *image_name;
@@ -186,6 +285,7 @@ typedef struct {
     char **data_files;
     uint32_t num_data_files;
     bool vhd;
+    bool iso;
     bool help;
     bool error;
 } Options;
@@ -206,6 +306,21 @@ enum {
     NUMBER_OF_GPT_TABLE_ENTRIES = 128,
     GPT_TABLE_SIZE = 16384,             // Minimum size per UEFI spec 2.10
     ALIGNMENT = 1048576,                // 1 MiB alignment value
+};
+
+// ISO 9660 / El Torito layout, in 2048 byte ISO sectors.
+// ISO 9660 reserves sectors 0-15 (first 32KiB) as a "system area", which holds the
+//   protective MBR + GPT headers/tables; all GPT structures end before 24KiB for all
+//   supported LBA sizes. Everything here fits in the gap before the ESP at 1MiB.
+enum {
+    ISO_SECTOR_SIZE      = 2048,
+    ISO_PVD_LBA          = 16,		// Primary Volume Descriptor
+    ISO_BOOT_RECORD_LBA  = 17,          // El Torito Boot Record Volume Descriptor
+    ISO_TERMINATOR_LBA   = 18,          // Volume Descriptor Set Terminator
+    ISO_BOOT_CATALOG_LBA = 19,          // El Torito Boot Catalog
+    ISO_ROOT_DIR_LBA     = 20,          // Root directory extent
+    ISO_L_PATH_TABLE_LBA = 21,          // Little endian path table
+    ISO_M_PATH_TABLE_LBA = 22,          // Big endian path table
 };
 
 // -------------------------------------
@@ -233,7 +348,7 @@ uint64_t bytes_to_lbas(const uint64_t bytes) {
 // Pad out 0s to full lba size
 // =====================================
 void write_full_lba_size(FILE *image) {
-    uint8_t zero_sector[512];
+    uint8_t zero_sector[512] = { 0 };
     for (uint8_t i = 0; i < (lba_size - sizeof zero_sector) / sizeof zero_sector; i++)
         fwrite(zero_sector, sizeof zero_sector, 1, image);
 }
@@ -290,10 +405,8 @@ void create_crc32_table(void) {
     for (int32_t n = 0; n < 256; n++) {
         c = (uint32_t)n;
         for (uint8_t k = 0; k < 8; k++) {
-            if (c & 1) 
-                c = 0xedb88320L ^ (c >> 1);
-            else
-                c = c >> 1;
+            if (c & 1) c = 0xedb88320L ^ (c >> 1);
+            else       c >>= 1;
         }
         crc_table[n] = c;
     }
@@ -494,14 +607,17 @@ bool write_esp(FILE *image) {
         .bootsect_sig    = 0xAA55,     
     };
 
-    //.BPB_FATSz32 = From FAT docs: TMP1 = disk_size_sectors - reserved sector count;
-    //                              TMP2 = (256 * sectors per cluster) + number of FATs;
-    //                              For FAT32 => TMP2 = TMP2 / 2;
-    //                              FATSz32 = (TMP1 + (TMP2 - 1)) / TMP2;
-    // This should get the # of sectors (LBAs) required to hold all of the clusters for the ESP size,
-    //   for 1 FAT table.
-    uint32_t temp = ((256 * vbr.BPB_SecPerClus) + vbr.BPB_NumFATs) / 2;
-    vbr.BPB_FATSz32 = ((esp_size_lbas - reserved_sectors) + (temp-1)) / temp;
+    //.BPB_FATSz32 = # of sectors (LBAs) required for 1 FAT table to hold all clusters
+    //   for the ESP size. The formula from the FAT docs (fatgen103.doc) assumes 512 byte
+    //   sectors, and oversizes FATs for larger sectors, leaving too few clusters for
+    //   FAT32 (under 65525). This is a general version for any sector size:
+    //   TMP1 = disk_size_sectors - reserved sector count + 2 reserved FAT entries (as sectors)
+    //   TMP2 = (FAT entries per sector * sectors per cluster) + number of FATs
+    //   FATSz32 = (TMP1 + (TMP2 - 1)) / TMP2;
+    const uint64_t fat_entries_per_sector = lba_size / 4;
+    const uint64_t tmp1 = (esp_size_lbas - reserved_sectors) + (2 * vbr.BPB_SecPerClus);
+    const uint64_t tmp2 = (fat_entries_per_sector * vbr.BPB_SecPerClus) + vbr.BPB_NumFATs;
+    vbr.BPB_FATSz32 = (tmp1 + (tmp2 - 1)) / tmp2;
 
     // Fill out file system info sector
     FSInfo fsinfo = {
@@ -531,11 +647,8 @@ bool write_esp(FILE *image) {
     }
     write_full_lba_size(image);
 
-    // Go to backup boot sector location
+    // Write VBR and FSInfo at backup boot sector location
     fseek(image, (esp_lba + vbr.BPB_BkBootSec) * lba_size, SEEK_SET);
-
-    // Write VBR and FSInfo at backup location
-    fseek(image, esp_lba * lba_size, SEEK_SET);
     if (fwrite(&vbr, 1, sizeof vbr, image) != sizeof vbr) {
         fprintf(stderr, "Error: Could not write VBR to image\n");
         return false;
@@ -1032,18 +1145,7 @@ Options get_opts(int argc, char *argv[]) {
                 options.error = true;
                 return options;
             }
-
-            // Enforce minimum size of ESP per LBA size
-            if ((options.lba_size == 512  && options.esp_size < 33)  ||
-                (options.lba_size == 1024 && options.esp_size < 65)  ||
-                (options.lba_size == 2048 && options.esp_size < 129) ||
-                (options.lba_size == 4096 && options.esp_size < 257)) {
-
-                fprintf(stderr, "Error: ESP Must be a minimum of 33/65/129/257 MiB for "
-                                "LBA sizes 512/1024/2048/4096 respectively\n");
-                options.error = true;
-                return options;
-            }
+            
             continue;
         }
 
@@ -1055,15 +1157,9 @@ Options get_opts(int argc, char *argv[]) {
                 return options;
             }
 
-            // Enforce minimum size of ESP per LBA size
             options.esp_size = strtol(argv[i], NULL, 10);
-            if ((options.lba_size == 512  && options.esp_size < 33)  ||
-                (options.lba_size == 1024 && options.esp_size < 65)  ||
-                (options.lba_size == 2048 && options.esp_size < 129) ||
-                (options.lba_size == 4096 && options.esp_size < 257)) {
-
-                fprintf(stderr, "Error: ESP Must be a minimum of 33/65/129/257 MiB for "
-                                "LBA sizes 512/1024/2048/4096 respectively\n");
+            if (options.esp_size == 0) {
+                fprintf(stderr, "Error: Invalid ESP size '%s'\n", argv[i]);
                 options.error = true;
                 return options;
             }
@@ -1194,6 +1290,15 @@ Options get_opts(int argc, char *argv[]) {
             options.vhd = true; 
             continue;
         }
+
+        if (!strcmp(argv[i], "-cd") ||
+            !strcmp(argv[i], "--iso")) {
+            // Add ISO 9660 + El Torito structures for a hybrid ISO image,
+            //   bootable as optical media or GPT disk 
+
+            options.iso = true; 
+            continue;
+        }
     }
 
     return options;
@@ -1312,6 +1417,223 @@ void add_fixed_vhd_footer(FILE *image) {
 }
 
 // =============================
+// ISO 9660 helper functions
+// =============================
+Both_Endian_16 both_endian_16(const uint16_t value) {
+    return (Both_Endian_16){
+        .le = value,
+        .be = (uint16_t)((value >> 8) | (value << 8)),
+    };
+}
+
+uint32_t swap_endian_32(const uint32_t value) {
+    return ((value >> 24) & 0x000000FF) |
+           ((value >>  8) & 0x0000FF00) |
+           ((value <<  8) & 0x00FF0000) |
+           ((value << 24) & 0xFF000000);
+}
+
+Both_Endian_32 both_endian_32(const uint32_t value) {
+    return (Both_Endian_32){ .le = value, .be = swap_endian_32(value) };
+}
+
+// Copy string into fixed size field, padding the rest with spaces (no NUL terminator)
+void iso_set_str(char *field, const size_t field_len, const char *str) {
+    memset(field, ' ', field_len);
+    for (size_t i = 0; i < field_len && str[i]; i++) field[i] = str[i];
+}
+
+// Fill out a directory record + file identifier at buf, return length of the record
+uint8_t iso_dir_record(uint8_t *buf, const char *file_id, const uint8_t file_id_len,
+                       const uint32_t extent_lba, const uint32_t data_length,
+                       const uint8_t flags, const struct tm *tm) {
+    // Record length must be even, add padding byte if file identifier length is even
+    const uint8_t length = sizeof(Iso_Dir_Record) + file_id_len + (file_id_len % 2 == 0);
+
+    Iso_Dir_Record record = {
+        .length = length,
+        .ext_attr_length = 0,
+        .extent_lba = both_endian_32(extent_lba),
+        .data_length = both_endian_32(data_length),
+        .date = { tm->tm_year, tm->tm_mon + 1, tm->tm_mday,
+                  tm->tm_hour, tm->tm_min, tm->tm_sec, 0 },  // GMT offset 0
+        .flags = flags,
+        .file_unit_size = 0,
+        .interleave_gap = 0,
+        .volume_seq_number = both_endian_16(1),
+        .file_id_length = file_id_len,
+    };
+
+    memset(buf, 0, length);
+
+    memcpy(buf, &record, sizeof record);
+    memcpy(buf + sizeof record, file_id, file_id_len);
+
+    return length;
+}
+
+// Write 2048 byte ISO sector to image at given ISO sector number
+bool iso_write_sector(FILE *image, const uint32_t iso_lba, const void *sector) {
+    fseek(image, (uint64_t)iso_lba * ISO_SECTOR_SIZE, SEEK_SET);
+    return fwrite(sector, 1, ISO_SECTOR_SIZE, image) == ISO_SECTOR_SIZE;
+}
+
+// =============================
+// Write ISO 9660 + El Torito structures to make a hybrid ISO.
+//   The El Torito boot catalog points to the existing ESP (FAT32); when used as
+//   optical media, UEFI firmware will find & boot the ESP through El Torito.
+//   The GPT is left unchanged, so the same image still works as a hard disk/USB image.
+//   The ESP/data partitions are also visible as files in the ISO 9660 filesystem.
+// =============================
+bool write_iso9660(FILE *image) {
+    // Partitions are 1MiB aligned, so these will always convert to whole ISO sectors
+    const uint64_t iso_size_sectors = image_size / ISO_SECTOR_SIZE;
+    const uint64_t esp_bytes = esp_size_lbas * lba_size;
+    const uint64_t data_bytes = data_size_lbas * lba_size;
+
+    if (iso_size_sectors > UINT32_MAX || esp_bytes > UINT32_MAX || data_bytes > UINT32_MAX) {
+        fprintf(stderr, "Error: Image and partition sizes must be < 4GiB for ISO 9660\n");
+        return false;
+    }
+
+    // Date/time values for directory records and volume descriptor
+    const time_t now = time(NULL);
+    const struct tm *tm = gmtime(&now);
+    char date[17] = { 0 };  // Last byte is GMT offset = 0
+    strftime(date, sizeof date, "%Y%m%d%H%M%S", tm);
+    date[14] = date[15] = '0';  // Hundredths of a second
+
+    uint8_t sector[ISO_SECTOR_SIZE];
+
+    // Primary Volume Descriptor ------------------------
+    Iso_Primary_Volume_Descriptor pvd = { 0 };
+
+    pvd.type = 1;
+    memcpy(pvd.id, "CD001", sizeof pvd.id);
+    pvd.version = 1;
+    iso_set_str(pvd.system_id, sizeof pvd.system_id, "");
+    iso_set_str(pvd.volume_id, sizeof pvd.volume_id, "UEFI_ISO");
+    pvd.volume_space_size = both_endian_32(iso_size_sectors);
+    pvd.volume_set_size = both_endian_16(1);
+    pvd.volume_seq_number = both_endian_16(1);
+    pvd.logical_block_size = both_endian_16(ISO_SECTOR_SIZE);
+    pvd.path_table_size = both_endian_32(10);   // Only root directory entry
+    pvd.l_path_table_lba = ISO_L_PATH_TABLE_LBA;
+    pvd.m_path_table_lba = swap_endian_32(ISO_M_PATH_TABLE_LBA);
+    iso_dir_record((uint8_t *)&pvd.root_dir_record, "\0", 1,
+                   ISO_ROOT_DIR_LBA, ISO_SECTOR_SIZE, 0x02, tm);
+    iso_set_str(pvd.volume_set_id, sizeof pvd.volume_set_id, "");
+    iso_set_str(pvd.publisher_id, sizeof pvd.publisher_id, "");
+    iso_set_str(pvd.data_preparer_id, sizeof pvd.data_preparer_id, "");
+    iso_set_str(pvd.application_id, sizeof pvd.application_id, "WRITE_GPT");
+    iso_set_str(pvd.copyright_file_id, sizeof pvd.copyright_file_id, "");
+    iso_set_str(pvd.abstract_file_id, sizeof pvd.abstract_file_id, "");
+    iso_set_str(pvd.bibliographic_file_id, sizeof pvd.bibliographic_file_id, "");
+    memcpy(pvd.creation_date, date, sizeof date);
+    memcpy(pvd.modification_date, date, sizeof date);
+    memset(pvd.expiration_date, '0', sizeof pvd.expiration_date - 1);   // Not specified
+    memset(pvd.effective_date, '0', sizeof pvd.effective_date - 1);     // Not specified
+    pvd.file_structure_version = 1;
+
+    if (!iso_write_sector(image, ISO_PVD_LBA, &pvd)) return false;
+
+    // El Torito Boot Record Volume Descriptor ----------
+    El_Torito_Boot_Record boot_record = { 0 };
+
+    boot_record.type = 0;
+    memcpy(boot_record.id, "CD001", sizeof boot_record.id);
+    boot_record.version = 1;
+    memcpy(boot_record.boot_system_id, "EL TORITO SPECIFICATION", 23);  // Rest is 0 padded
+    boot_record.boot_catalog_lba = ISO_BOOT_CATALOG_LBA;
+
+    if (!iso_write_sector(image, ISO_BOOT_RECORD_LBA, &boot_record)) return false;
+
+    // Volume Descriptor Set Terminator -----------------
+    memset(sector, 0, sizeof sector);
+    sector[0] = 255;
+    memcpy(sector + 1, "CD001", 5);
+    sector[6] = 1;
+
+    if (!iso_write_sector(image, ISO_TERMINATOR_LBA, sector)) return false;
+
+    // El Torito Boot Catalog ---------------------------
+    El_Torito_Validation_Entry validation = {
+        .header_id = 1,
+        .platform_id = 0xEF,    // EFI
+        .reserved = 0,
+        .id_string = { 0 },
+        .checksum = 0,          // Calculated below
+        .key_55 = 0x55,
+        .key_AA = 0xAA,
+    };
+
+    uint16_t words[sizeof validation / 2];
+    memcpy(words, &validation, sizeof validation);
+    uint16_t sum = 0;
+    for (size_t i = 0; i < sizeof validation / 2; i++) sum += words[i];
+    validation.checksum = -sum;
+
+    // Sector count is a 16 bit count of 512 byte sectors, which can't hold the size of
+    //   a FAT32 ESP (minimum ~33MiB). UEFI treats a sector count of 0/1 as
+    //   "use the rest of the media", and the FAT driver uses the size in the FAT32 VBR.
+    const uint64_t esp_512_sectors = esp_bytes / 512;
+    El_Torito_Section_Entry default_entry = {
+        .boot_indicator = 0x88, // Bootable
+        .media_type = 0,        // No emulation
+        .load_segment = 0,
+        .system_type = 0,
+        .unused_1 = 0,
+        .sector_count = esp_512_sectors > 0xFFFF ? 0 : esp_512_sectors,
+        .load_rba = (esp_lba * lba_size) / ISO_SECTOR_SIZE,
+        .unused_2 = { 0 },
+    };
+
+    memset(sector, 0, sizeof sector);
+
+    memcpy(sector, &validation, sizeof validation);
+    memcpy(sector + sizeof validation, &default_entry, sizeof default_entry);
+
+    if (!iso_write_sector(image, ISO_BOOT_CATALOG_LBA, sector)) return false;
+
+    // Root directory -----------------------------------
+    // ".", "..", files for ESP/data partitions
+    memset(sector, 0, sizeof sector);
+
+    uint8_t *p = sector;
+    p += iso_dir_record(p, "\0", 1, ISO_ROOT_DIR_LBA, ISO_SECTOR_SIZE, 0x02, tm);   // "."
+    p += iso_dir_record(p, "\1", 1, ISO_ROOT_DIR_LBA, ISO_SECTOR_SIZE, 0x02, tm);   // ".."
+    p += iso_dir_record(p, "ESP.IMG;1", 9,
+                        (esp_lba * lba_size) / ISO_SECTOR_SIZE, esp_bytes, 0, tm);
+    p += iso_dir_record(p, "DATA.IMG;1", 10,
+                        (data_lba * lba_size) / ISO_SECTOR_SIZE, data_bytes, 0, tm);
+
+    if (!iso_write_sector(image, ISO_ROOT_DIR_LBA, sector)) return false;
+
+    // Path tables (root directory only) ----------------
+    // Little endian
+    memset(sector, 0, sizeof sector);
+    sector[0] = 1;                      // Length of directory identifier
+    sector[1] = 0;                      // Extended attribute record length
+    const uint32_t root_lba_le = ISO_ROOT_DIR_LBA;
+    memcpy(sector + 2, &root_lba_le, 4);
+    sector[6] = 1;                      // Parent directory number (16 bit)
+    sector[7] = 0;
+    sector[8] = 0;                      // Directory identifier (root), sector[9] = padding
+
+    if (!iso_write_sector(image, ISO_L_PATH_TABLE_LBA, sector)) return false;
+
+    // Big endian
+    const uint32_t root_lba_be = swap_endian_32(ISO_ROOT_DIR_LBA);
+    memcpy(sector + 2, &root_lba_be, 4);
+    sector[6] = 0;
+    sector[7] = 1;
+
+    if (!iso_write_sector(image, ISO_M_PATH_TABLE_LBA, sector)) return false;
+
+    return true;
+}
+
+// =============================
 // MAIN
 // =============================
 int main(int argc, char *argv[]) {
@@ -1346,9 +1668,15 @@ int main(int argc, char *argv[]) {
                 "                       size is 1 MiB\n" 
                 "-es --esp-size         Set the size of the EFI System Partition in MiB\n"
                 "-h  --help             Print this help text\n"
-                "-i  --image-name       Set the image name. Default name is 'test.hdd'\n"
-                "-l  --lba-size         Set the lba (sector) size in bytes; This is \n"
-                "                       experimental, as tools are lacking for proper testing.\n"
+                "-i  --image-name       Set the image name. Default name is 'test.hdd', or\n"
+                "                       'test.iso' if using -cd/--iso\n"
+                "-cd --iso              Create hybrid ISO image; Adds ISO 9660 & El Torito\n"
+                "                       (UEFI) boot structures pointing to the ESP. The image\n"
+                "                       is bootable as a CD/DVD, and bootable as a GPT\n"
+                "                       disk e.g. when written to a USB drive. With an LBA size\n"
+                "                       of 2048, the GPT & ESP sectors match CD/DVD sectors.\n"
+                "                       The image name will have a .iso suffix.\n"
+                "-l  --lba-size         Set the lba (sector) size in bytes\n"
                 "                       Valid sizes: 512/1024/2048/4096\n" 
                 "-v  --vhd              Create a fixed vhd footer and add it to the end of the\n" 
                 "                       disk image. The image name will have a .vhd suffix.\n",
@@ -1357,25 +1685,30 @@ int main(int argc, char *argv[]) {
     }
 
     // Using .hdd to ensure this also works by default in e.g. VirtualBox or other programs
-    char *image_name = "test.hdd";  
+    char *image_name = options.iso ? "test.iso" : "test.hdd";  
 
     if (options.image_name) image_name = options.image_name;
 
+    if (options.iso && options.vhd) {
+        fprintf(stderr, "Error: --iso and --vhd can not be used together\n");
+        return EXIT_FAILURE;
+    }
+
     if (options.lba_size) lba_size = options.lba_size;
 
-    if (options.esp_size) {
-        // Enforce minimum sizes for ESP according to LBA size
-        if ((lba_size == 512  && options.esp_size < 33)  ||
-            (lba_size == 1024 && options.esp_size < 65)  ||
-            (lba_size == 2048 && options.esp_size < 129) ||
-            (lba_size == 4096 && options.esp_size < 257)) {
+    if (options.esp_size) esp_size = (uint64_t)options.esp_size * ALIGNMENT;
 
-            fprintf(stderr, "Error: ESP Must be a minimum of 33/65/129/257 MiB for "
-                            "LBA sizes 512/1024/2048/4096 respectively\n");
-            return EXIT_FAILURE;
-        }
+    // Enforce minimum ESP size for LBA size; also applies to default ESP size
+    if ((lba_size == 512  && esp_size < 33  * (uint64_t)ALIGNMENT) ||
+        (lba_size == 1024 && esp_size < 65  * (uint64_t)ALIGNMENT) ||
+        (lba_size == 2048 && esp_size < 129 * (uint64_t)ALIGNMENT) ||
+        (lba_size == 4096 && esp_size < 257 * (uint64_t)ALIGNMENT)) {
 
-        esp_size = options.esp_size * ALIGNMENT; 
+        fprintf(stderr, "Error: ESP Must be minimum 33/65/129/257 MiB for "
+                        "LBA sizes 512/1024/2048/4096 respectively; "
+                        "ESP size is %"PRIu64" MiB (set with -es)\n",
+                        esp_size / ALIGNMENT);
+        return EXIT_FAILURE;
     }
 
     // NOTE: Data partition will always be at least 1 MiB in size
@@ -1389,8 +1722,15 @@ int main(int argc, char *argv[]) {
     //   2 GPT tables
     //   MBR
     //   GPT headers
-    const uint64_t padding = (ALIGNMENT*2 + (lba_size * ((gpt_table_lbas*2) + 1 + 2))); 
-    image_size = esp_size + data_size + padding; 
+    const uint64_t padding = (ALIGNMENT*2 + (lba_size * ((gpt_table_lbas*2) + 1 + 2)));
+
+    // Round the image file size up to a 4KiB multiple here, before LBA values are set,
+    //   so the secondary GPT header is in the last LBA of the disk instead of having
+    //   padding after it. For vhd, the 512 byte footer is part of the 4KiB aligned file
+    //   size, but not part of the disk itself.
+    const uint64_t footer_size = options.vhd ? sizeof(Vhd) : 0;
+    image_size = esp_size + data_size + padding + footer_size;
+    image_size = ((image_size + 4095) / 4096) * 4096 - footer_size;
     image_size_lbas = bytes_to_lbas(image_size);
     align_lba = ALIGNMENT / lba_size;
     esp_lba = align_lba;
@@ -1416,6 +1756,17 @@ int main(int argc, char *argv[]) {
         image_name = buf;
     }
 
+    if (options.iso) {
+        // Add ISO suffix to image name
+        char *buf = calloc(1, strlen(image_name) + 5);
+        strcpy(buf, image_name);
+
+        char *dot_pos = strrchr(buf, '.');
+        if (!dot_pos) dot_pos = buf + strlen(buf); 
+        strcpy(dot_pos, ".iso");
+        image_name = buf;
+    }
+
     // Open image file
     image = fopen(image_name, "wb+");
     if (!image) {
@@ -1423,7 +1774,7 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    // Print info on sizes and image for user
+    // Print size/image info for user
     printf("IMAGE NAME: %s\n"
            "LBA SIZE: %"PRIu64"\n"
            "ESP SIZE: %"PRIu64"MiB\n"
@@ -1502,36 +1853,36 @@ int main(int argc, char *argv[]) {
         free(options.data_files);
     }
 
-    // Pad file to next 4KiB aligned size
-    fseek(image, 0, SEEK_END);
-    uint64_t current_size = ftell(image);
-    uint64_t new_size = current_size - (current_size % 4096) + 4096;
-    uint8_t byte = 0;
-
+    // NOTE: Image is already full size, the secondary GPT header was written to
+    //   the last LBA, and image_size was 4KiB aligned (minus vhd footer)
     if (options.vhd) {
-        fseek(image, new_size - (sizeof(Vhd) + 1), SEEK_SET);
-        fwrite(&byte, 1, 1, image);
-
         // Add a fixed Virtual Hard Disk footer to the disk image
         add_fixed_vhd_footer(image);
         printf("Added VHD footer\n");
+    }
 
-        // Image_name had .vhd concat-ed on in a separate buffer
-        free(image_name);   
-    } else {
-        // No vhd footer
-        fseek(image, new_size - 1, SEEK_SET);
-        fwrite(&byte, 1, 1, image);
+    if (options.iso) {
+        // Add ISO 9660 + El Torito structures for hybrid ISO image
+        if (!write_iso9660(image)) {
+            fprintf(stderr, "Error: could not write ISO 9660/El Torito structures for file %s\n", 
+                    image_name);
+            fclose(image);
+            return EXIT_FAILURE;
+        }
+        printf("Added ISO 9660 & El Torito boot structures\n");
     }
 
     // Add disk image info file to hold at minimum the size of this disk image;
     //   this could be used in an EFI application later as part of an installer, for example
-    image_size = new_size; // Image size is used to write info file
-    if (!add_disk_image_info_file(image)) 
+    image_size += footer_size;  // Info file uses full image file size, including vhd footer
+    if (!add_disk_image_info_file(image))
         fprintf(stderr, "Error: Could not add disk image info file to '%s'\n", image_name);
 
     // File cleanup
     fclose(image);
+
+    // If image_name had .vhd/.iso concat-ed on in a separate buffer
+    if (options.vhd || options.iso) free(image_name);
 
     return EXIT_SUCCESS;
 }
