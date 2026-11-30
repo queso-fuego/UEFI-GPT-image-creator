@@ -1005,7 +1005,9 @@ bool add_disk_image_info_file(FILE *image) {
     }
     if (!fp) return false;
 
-    fprintf(fp, "DISK_SIZE=%"PRIu64"\n", image_size);
+    fprintf(fp, "DISK_SIZE=%"PRIu64"\n"
+    		"LBA_SIZE=%"PRIu64"\n", 
+    	        image_size, lba_size);
     fclose(fp);
 
     fp = fopen("FILE.TXT", "rb");

@@ -16,7 +16,7 @@ The size of both partitions can be changed with command line parameters, see **U
 If the file `BOOTX64.EFI` is found in the current directory when `write_gpt` is ran, it will be added to the `/EFI/BOOT/` directory in the ESP.
 This file is assumed to be an x86_64 EFI Application, and will be booted automatically in QEMU/OVMF or on UEFI compliant hardware.
 
-A `FILE.TXT` file will be created containing the size of the generated image, and added to the `/EFI/BOOT/` directory.
+A `FILE.TXT` file will be created containing the size of the generated image (`DISK_SIZE`) and its LBA size in bytes (`LBA_SIZE`), added to the `/EFI/BOOT/` directory. The `DISK_LBA` values for data partition files is in `LBA_SIZE` chunks, which can differ from the block size of the boot media e.g. 2048 byte blocks booting a hybrid ISO image (`--iso`) as a CD/DVD.
 
 If adding files to the data partition with `-ad <files> --add-data-files <files>`, a `FILE.TXT` file will be created in `/EFI/BOOT/` in the ESP. It will have info on each file added, including each file's name, size in bytes, and starting lba (disk sector) in the disk image.
 The purpose of this is to e.g. find a kernel or other files more easily within an EFI application, but not impose or create any set filesystem.
