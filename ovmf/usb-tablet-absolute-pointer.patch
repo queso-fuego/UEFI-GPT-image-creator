@@ -1,0 +1,573 @@
+diff --git a/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/MouseHid.c b/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/MouseHid.c
+index 96e3e5c..d43ed82 100644
+--- a/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/MouseHid.c
++++ b/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/MouseHid.c
+@@ -222,6 +222,242 @@ ParseHidItem (
+   }
+ }
+ 
++//
++// Usages, as (Usage Page << 16) | Usage ID
++//
++#define HID_USAGE_GD_X              0x00010030
++#define HID_USAGE_GD_Y              0x00010031
++#define HID_USAGE_BUTTON_1          0x00090001
++#define HID_USAGE_BUTTON_2          0x00090002
++#define HID_USAGE_DIG_TIP_SWITCH    0x000D0042
++#define HID_USAGE_DIG_BARREL_SWITCH 0x000D0044
++
++#define MAX_LOCAL_USAGES  32
++
++/**
++  Get the data of a HID item as a signed value.
++
++  @param  HidItem       Pointer to the HID item.
++
++  @return The sign-extended data of the HID item.
++
++**/
++STATIC
++INT32
++GetItemSignedData (
++  IN  HID_ITEM  *HidItem
++  )
++{
++  switch (HidItem->Size) {
++    case 1:
++      return HidItem->Data.Int8;
++    case 2:
++      return HidItem->Data.Int16;
++    case 4:
++      return HidItem->Data.Int32;
++  }
++
++  return 0;
++}
++
++/**
++  Find the absolute X/Y input fields of a report descriptor, with the buttons
++  or digitizer switches in the same report.
++
++  Fields are taken from one report only: the one holding the first absolute X.
++  With FindReportId TRUE, only that report's ID is recorded. With FindReportId
++  FALSE, the fields of report Layout->ReportId are recorded.
++
++  @param  Layout            Report layout to fill in.
++  @param  ReportDescriptor  Report descriptor to parse.
++  @param  ReportSize        Report descriptor size.
++  @param  FindReportId      TRUE to find the report ID, FALSE to find the fields.
++
++**/
++STATIC
++VOID
++ScanAbsoluteFields (
++  IN OUT USB_ABSOLUTE_REPORT_LAYOUT  *Layout,
++  IN     UINT8                       *ReportDescriptor,
++  IN     UINTN                       ReportSize,
++  IN     BOOLEAN                     FindReportId
++  )
++{
++  UINT8          *DescriptorEnd;
++  UINT8          *Ptr;
++  HID_ITEM       HidItem;
++  UINT32         Data;
++  UINT32         UsagePage;
++  INT32          LogicalMin;
++  INT32          LogicalMax;
++  UINT32         LogicalMaxRaw;
++  UINT32         FieldSize;
++  UINT32         FieldCount;
++  UINT8          ReportId;
++  UINT32         Usages[MAX_LOCAL_USAGES];
++  UINTN          UsageCount;
++  UINT32         UsageMin;
++  UINT32         UsageMax;
++  UINT32         BitOffset[256];
++  UINT32         Index;
++  UINT32         Usage;
++  USB_HID_FIELD  *Field;
++  BOOLEAN        XFound;
++
++  DescriptorEnd = ReportDescriptor + ReportSize;
++  UsagePage     = 0;
++  LogicalMin    = 0;
++  LogicalMax    = 0;
++  LogicalMaxRaw = 0;
++  FieldSize     = 0;
++  FieldCount    = 0;
++  ReportId      = 0;
++  UsageCount    = 0;
++  UsageMin      = 0;
++  UsageMax      = 0;
++  XFound        = FALSE;
++  ZeroMem (BitOffset, sizeof (BitOffset));
++
++  for (Ptr = GetNextHidItem (ReportDescriptor, DescriptorEnd, &HidItem);
++       Ptr != NULL && HidItem.Format == HID_ITEM_FORMAT_SHORT;
++       Ptr = GetNextHidItem (Ptr, DescriptorEnd, &HidItem))
++  {
++    Data = GetItemData (&HidItem);
++
++    switch (HidItem.Type) {
++      case HID_ITEM_TYPE_GLOBAL:
++        switch (HidItem.Tag) {
++          case HID_GLOBAL_ITEM_TAG_USAGE_PAGE:
++            UsagePage = Data & 0xFFFF;
++            break;
++          case HID_GLOBAL_ITEM_TAG_LOGICAL_MINIMUM:
++            LogicalMin = GetItemSignedData (&HidItem);
++            break;
++          case HID_GLOBAL_ITEM_TAG_LOGICAL_MAXIMUM:
++            LogicalMax    = GetItemSignedData (&HidItem);
++            LogicalMaxRaw = Data;
++            break;
++          case HID_GLOBAL_ITEM_TAG_REPORT_SIZE:
++            FieldSize = Data;
++            break;
++          case HID_GLOBAL_ITEM_TAG_REPORT_COUNT:
++            FieldCount = Data;
++            break;
++          case HID_GLOBAL_ITEM_TAG_REPORT_ID:
++            ReportId             = (UINT8)Data;
++            Layout->UsesReportId = TRUE;
++            break;
++        }
++
++        break;
++
++      case HID_ITEM_TYPE_LOCAL:
++        //
++        // A 4-byte usage carries its own usage page in the high 16 bits
++        //
++        if (HidItem.Size < 4) {
++          Data |= UsagePage << 16;
++        }
++
++        switch (HidItem.Tag) {
++          case HID_LOCAL_ITEM_TAG_USAGE:
++            if (UsageCount < MAX_LOCAL_USAGES) {
++              Usages[UsageCount++] = Data;
++            }
++
++            break;
++          case HID_LOCAL_ITEM_TAG_USAGE_MINIMUM:
++            UsageMin = Data;
++            break;
++          case HID_LOCAL_ITEM_TAG_USAGE_MAXIMUM:
++            UsageMax = Data;
++            break;
++        }
++
++        break;
++
++      case HID_ITEM_TYPE_MAIN:
++        if ((HidItem.Tag == HID_MAIN_ITEM_TAG_INPUT) && (FieldSize > 0)) {
++          for (Index = 0; Index < FieldCount; Index++) {
++            //
++            // Each field takes the next usage, the last one repeating,
++            // or the next one from the Usage Minimum/Maximum range
++            //
++            if (UsageCount > 0) {
++              Usage = Usages[MIN (Index, UsageCount - 1)];
++            } else if (UsageMax >= UsageMin + Index) {
++              Usage = UsageMin + Index;
++            } else {
++              continue;
++            }
++
++            if (((Data & (HID_MAIN_ITEM_CONSTANT | HID_MAIN_ITEM_VARIABLE)) != HID_MAIN_ITEM_VARIABLE) ||
++                (FieldSize > 32))
++            {
++              continue;
++            }
++
++            if (FindReportId) {
++              if ((Usage == HID_USAGE_GD_X) && ((Data & HID_MAIN_ITEM_RELATIVE) == 0) && !XFound) {
++                Layout->ReportId = ReportId;
++                XFound           = TRUE;
++              }
++
++              continue;
++            }
++
++            if (ReportId != Layout->ReportId) {
++              continue;
++            }
++
++            switch (Usage) {
++              case HID_USAGE_GD_X:
++                Field = ((Data & HID_MAIN_ITEM_RELATIVE) == 0) ? &Layout->X : NULL;
++                break;
++              case HID_USAGE_GD_Y:
++                Field = ((Data & HID_MAIN_ITEM_RELATIVE) == 0) ? &Layout->Y : NULL;
++                break;
++              case HID_USAGE_BUTTON_1:
++              case HID_USAGE_DIG_TIP_SWITCH:
++                Field = &Layout->Touch;
++                break;
++              case HID_USAGE_BUTTON_2:
++              case HID_USAGE_DIG_BARREL_SWITCH:
++                Field = &Layout->Alt;
++                break;
++              default:
++                Field = NULL;
++            }
++
++            if ((Field != NULL) && !Field->Present) {
++              Field->Present    = TRUE;
++              Field->BitSize    = (UINT8)FieldSize;
++              Field->BitOffset  = BitOffset[ReportId] + Index * FieldSize;
++              Field->LogicalMin = LogicalMin;
++              //
++              // A maximum that looks negative next to a non-negative minimum
++              // is meant as unsigned, as many devices write it that way
++              //
++              Field->LogicalMax = ((LogicalMin >= 0) && (LogicalMax < 0)) ?
++                                  (INT32)MIN (LogicalMaxRaw, MAX_INT32) :
++                                  LogicalMax;
++            }
++          }
++
++          BitOffset[ReportId] += FieldSize * FieldCount;
++        }
++
++        //
++        // Local items only apply to the main item they precede
++        //
++        UsageCount = 0;
++        UsageMin   = 0;
++        UsageMax   = 0;
++        break;
++    }
++  }
++}
++
+ /**
+   Parse Mouse Report Descriptor.
+ 
+@@ -271,5 +507,16 @@ ParseMouseReportDescriptor (
+   UsbMouseAbsolutePointer->XLogicMin       = -1023;
+   UsbMouseAbsolutePointer->YLogicMin       = -1023;
+ 
++  //
++  // Look for absolute X/Y, as from a tablet or touchscreen
++  //
++  ZeroMem (&UsbMouseAbsolutePointer->ReportLayout, sizeof (USB_ABSOLUTE_REPORT_LAYOUT));
++  ScanAbsoluteFields (&UsbMouseAbsolutePointer->ReportLayout, ReportDescriptor, ReportSize, TRUE);
++  ScanAbsoluteFields (&UsbMouseAbsolutePointer->ReportLayout, ReportDescriptor, ReportSize, FALSE);
++  UsbMouseAbsolutePointer->ReportLayout.Absolute =
++    UsbMouseAbsolutePointer->ReportLayout.X.Present && UsbMouseAbsolutePointer->ReportLayout.Y.Present &&
++    (UsbMouseAbsolutePointer->ReportLayout.X.LogicalMax > UsbMouseAbsolutePointer->ReportLayout.X.LogicalMin) &&
++    (UsbMouseAbsolutePointer->ReportLayout.Y.LogicalMax > UsbMouseAbsolutePointer->ReportLayout.Y.LogicalMin);
++
+   return EFI_SUCCESS;
+ }
+diff --git a/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointer.c b/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointer.c
+index 9d01860..9e59512 100644
+--- a/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointer.c
++++ b/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointer.c
+@@ -511,15 +511,19 @@ IsUsbMouse (
+     return FALSE;
+   }
+ 
+-  if ((InterfaceDescriptor.InterfaceClass == CLASS_HID) &&
+-      (InterfaceDescriptor.InterfaceSubClass == SUBCLASS_BOOT) &&
+-      (InterfaceDescriptor.InterfaceProtocol == PROTOCOL_MOUSE)
+-      )
+-  {
+-    return TRUE;
++  if (InterfaceDescriptor.InterfaceClass != CLASS_HID) {
++    return FALSE;
+   }
+ 
+-  return FALSE;
++  //
++  // Take boot mice, and HID devices without a boot interface, such as tablets
++  // and touchscreens. Start() rejects the latter unless they report absolute X/Y.
++  //
++  if (InterfaceDescriptor.InterfaceSubClass == SUBCLASS_BOOT) {
++    return (BOOLEAN)(InterfaceDescriptor.InterfaceProtocol == PROTOCOL_MOUSE);
++  }
++
++  return TRUE;
+ }
+ 
+ /**
+@@ -544,6 +548,7 @@ InitializeUsbMouseDevice (
+ {
+   EFI_USB_IO_PROTOCOL        *UsbIo;
+   UINT8                      Protocol;
++  UINT8                      WantedProtocol;
+   EFI_STATUS                 Status;
+   EFI_USB_HID_DESCRIPTOR     *MouseHidDesc;
+   UINT8                      *ReportDesc;
+@@ -669,13 +674,39 @@ InitializeUsbMouseDevice (
+     return Status;
+   }
+ 
+-  UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxX = 1024;
+-  UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxY = 1024;
+-  UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxZ = 1024;
+-  UsbMouseAbsolutePointerDev->Mode.AbsoluteMinX = 0;
+-  UsbMouseAbsolutePointerDev->Mode.AbsoluteMinY = 0;
+-  UsbMouseAbsolutePointerDev->Mode.AbsoluteMinZ = 0;
+-  UsbMouseAbsolutePointerDev->Mode.Attributes   = 0x3;
++  if (UsbMouseAbsolutePointerDev->ReportLayout.Absolute) {
++    //
++    // Tablet or touchscreen: use the device's own coordinate range, from 0
++    //
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxX =
++      (UINT64)((INT64)UsbMouseAbsolutePointerDev->ReportLayout.X.LogicalMax - UsbMouseAbsolutePointerDev->ReportLayout.X.LogicalMin);
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxY =
++      (UINT64)((INT64)UsbMouseAbsolutePointerDev->ReportLayout.Y.LogicalMax - UsbMouseAbsolutePointerDev->ReportLayout.Y.LogicalMin);
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxZ = 0;
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMinX = 0;
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMinY = 0;
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMinZ = 0;
++    UsbMouseAbsolutePointerDev->Mode.Attributes   =
++      UsbMouseAbsolutePointerDev->ReportLayout.Alt.Present ? EFI_ABSP_SupportsAltActive : 0;
++  } else if (UsbMouseAbsolutePointerDev->InterfaceDescriptor.InterfaceSubClass == SUBCLASS_BOOT) {
++    //
++    // Boot mouse: turn its relative motion into a position in a 1024x1024 area
++    //
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxX = 1024;
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxY = 1024;
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxZ = 1024;
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMinX = 0;
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMinY = 0;
++    UsbMouseAbsolutePointerDev->Mode.AbsoluteMinZ = 0;
++    UsbMouseAbsolutePointerDev->Mode.Attributes   = 0x3;
++  } else {
++    //
++    // A HID device without absolute X/Y that is not a boot mouse
++    //
++    FreePool (Buf);
++    FreePool (ReportDesc);
++    return EFI_UNSUPPORTED;
++  }
+ 
+   //
+   // Let the cursor's starting position is in the center of the screen.
+@@ -686,25 +717,31 @@ InitializeUsbMouseDevice (
+     DivU64x32 (UsbMouseAbsolutePointerDev->Mode.AbsoluteMaxY + UsbMouseAbsolutePointerDev->Mode.AbsoluteMinY, 2);
+ 
+   //
+-  // Set boot protocol for the USB mouse.
+-  // This driver only supports boot protocol.
++  // Boot mice are read in boot protocol, which has a fixed report format.
++  // Absolute devices are read in report protocol, laid out as their report
++  // descriptor says. Only boot interfaces support Set_Protocol; others are
++  // always in report protocol.
+   //
+-  UsbGetProtocolRequest (
+-    UsbIo,
+-    UsbMouseAbsolutePointerDev->InterfaceDescriptor.InterfaceNumber,
+-    &Protocol
+-    );
+-  if (Protocol != BOOT_PROTOCOL) {
+-    Status = UsbSetProtocolRequest (
+-               UsbIo,
+-               UsbMouseAbsolutePointerDev->InterfaceDescriptor.InterfaceNumber,
+-               BOOT_PROTOCOL
+-               );
+-
+-    if (EFI_ERROR (Status)) {
+-      FreePool (Buf);
+-      FreePool (ReportDesc);
+-      return Status;
++  if (UsbMouseAbsolutePointerDev->InterfaceDescriptor.InterfaceSubClass == SUBCLASS_BOOT) {
++    WantedProtocol = UsbMouseAbsolutePointerDev->ReportLayout.Absolute ? REPORT_PROTOCOL : BOOT_PROTOCOL;
++    Protocol       = WantedProtocol;
++    UsbGetProtocolRequest (
++      UsbIo,
++      UsbMouseAbsolutePointerDev->InterfaceDescriptor.InterfaceNumber,
++      &Protocol
++      );
++    if (Protocol != WantedProtocol) {
++      Status = UsbSetProtocolRequest (
++                 UsbIo,
++                 UsbMouseAbsolutePointerDev->InterfaceDescriptor.InterfaceNumber,
++                 WantedProtocol
++                 );
++
++      if (EFI_ERROR (Status)) {
++        FreePool (Buf);
++        FreePool (ReportDesc);
++        return Status;
++      }
+     }
+   }
+ 
+@@ -730,6 +767,116 @@ InitializeUsbMouseDevice (
+   return EFI_SUCCESS;
+ }
+ 
++/**
++  Read one field of an input report.
++
++  @param  Field       Location of the field in the report.
++  @param  Report      Report data, after any report ID byte.
++  @param  Length      Size of the report data.
++  @param  Value       The field's value, sign-extended if its logical minimum
++                      is negative.
++
++  @retval TRUE        The field was read.
++  @retval FALSE       The report is too short to hold the field.
++
++**/
++STATIC
++BOOLEAN
++ReadReportField (
++  IN  CONST USB_HID_FIELD  *Field,
++  IN  CONST UINT8          *Report,
++  IN  UINTN                Length,
++  OUT INT32                *Value
++  )
++{
++  UINT32  Bits;
++  UINT32  Bit;
++  UINT32  Index;
++
++  if ((Field->BitOffset + Field->BitSize + 7) / 8 > Length) {
++    return FALSE;
++  }
++
++  Bits = 0;
++  for (Index = 0; Index < Field->BitSize; Index++) {
++    Bit = Field->BitOffset + Index;
++    if ((Report[Bit / 8] & (1 << (Bit % 8))) != 0) {
++      Bits |= (UINT32)1 << Index;
++    }
++  }
++
++  if ((Field->LogicalMin < 0) && (Field->BitSize < 32) &&
++      ((Bits & ((UINT32)1 << (Field->BitSize - 1))) != 0))
++  {
++    Bits |= MAX_UINT32 << Field->BitSize;
++  }
++
++  *Value = (INT32)Bits;
++  return TRUE;
++}
++
++/**
++  Update the pointer state from an input report of a device with absolute X/Y,
++  such as a tablet or touchscreen.
++
++  @param  UsbMouseAbsolutePointerDevice  The device the report came from.
++  @param  Report                         The report.
++  @param  Length                         Size of the report.
++
++**/
++STATIC
++VOID
++ParseAbsoluteReport (
++  IN OUT USB_MOUSE_ABSOLUTE_POINTER_DEV  *UsbMouseAbsolutePointerDevice,
++  IN     CONST UINT8                     *Report,
++  IN     UINTN                           Length
++  )
++{
++  USB_ABSOLUTE_REPORT_LAYOUT  *Layout;
++  INT32                       X;
++  INT32                       Y;
++  INT32                       Button;
++
++  Layout = &UsbMouseAbsolutePointerDevice->ReportLayout;
++
++  //
++  // Skip the device's other reports
++  //
++  if (Layout->UsesReportId) {
++    if ((Length < 1) || (Report[0] != Layout->ReportId)) {
++      return;
++    }
++
++    Report++;
++    Length--;
++  }
++
++  if (!ReadReportField (&Layout->X, Report, Length, &X) ||
++      !ReadReportField (&Layout->Y, Report, Length, &Y))
++  {
++    return;
++  }
++
++  //
++  // Report coordinates from 0, as AbsoluteMinX/Y are 0
++  //
++  X = MIN (MAX (X, Layout->X.LogicalMin), Layout->X.LogicalMax);
++  Y = MIN (MAX (Y, Layout->Y.LogicalMin), Layout->Y.LogicalMax);
++  UsbMouseAbsolutePointerDevice->State.CurrentX = (UINT64)((INT64)X - Layout->X.LogicalMin);
++  UsbMouseAbsolutePointerDevice->State.CurrentY = (UINT64)((INT64)Y - Layout->Y.LogicalMin);
++
++  UsbMouseAbsolutePointerDevice->State.ActiveButtons = 0;
++  if (Layout->Touch.Present && ReadReportField (&Layout->Touch, Report, Length, &Button) && (Button != 0)) {
++    UsbMouseAbsolutePointerDevice->State.ActiveButtons |= EFI_ABSP_TouchActive;
++  }
++
++  if (Layout->Alt.Present && ReadReportField (&Layout->Alt, Report, Length, &Button) && (Button != 0)) {
++    UsbMouseAbsolutePointerDevice->State.ActiveButtons |= EFI_ABS_AltActive;
++  }
++
++  UsbMouseAbsolutePointerDevice->StateChanged = TRUE;
++}
++
+ /**
+   Handler function for USB mouse's asynchronous interrupt transfer.
+ 
+@@ -815,6 +962,11 @@ OnMouseInterruptComplete (
+     return EFI_SUCCESS;
+   }
+ 
++  if (UsbMouseAbsolutePointerDevice->ReportLayout.Absolute) {
++    ParseAbsoluteReport (UsbMouseAbsolutePointerDevice, Data, DataLength);
++    return EFI_SUCCESS;
++  }
++
+   //
+   // Check mouse Data
+   // USB HID Specification specifies following data format:
+diff --git a/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointer.h b/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointer.h
+index bf7fa8d..79cb7a3 100644
+--- a/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointer.h
++++ b/MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointer.h
+@@ -55,6 +55,31 @@ typedef struct {
+   UINT8      Reserved;
+ } USB_MOUSE_BUTTON_DATA;
+ 
++///
++/// Where one input field sits in a report, from the HID report descriptor
++///
++typedef struct {
++  BOOLEAN    Present;
++  UINT8      BitSize;
++  UINT32     BitOffset;   ///< From the start of the report, after any report ID byte
++  INT32      LogicalMin;
++  INT32      LogicalMax;
++} USB_HID_FIELD;
++
++///
++/// Report layout of a device that reports absolute X/Y, such as a tablet or
++/// touchscreen. Such devices are read in report protocol, not boot protocol.
++///
++typedef struct {
++  BOOLEAN          Absolute;
++  BOOLEAN          UsesReportId;
++  UINT8            ReportId;
++  USB_HID_FIELD    X;
++  USB_HID_FIELD    Y;
++  USB_HID_FIELD    Touch;   ///< Button 1, or digitizer Tip Switch
++  USB_HID_FIELD    Alt;     ///< Button 2, or digitizer Barrel Switch
++} USB_ABSOLUTE_REPORT_LAYOUT;
++
+ ///
+ /// Device instance of USB mouse.
+ ///
+@@ -75,6 +100,7 @@ typedef struct {
+   EFI_ABSOLUTE_POINTER_MODE        Mode;
+   BOOLEAN                          StateChanged;
+   USB_MOUSE_BUTTON_DATA            PrivateData;
++  USB_ABSOLUTE_REPORT_LAYOUT       ReportLayout;
+   EFI_UNICODE_STRING_TABLE         *ControllerNameTable;
+ } USB_MOUSE_ABSOLUTE_POINTER_DEV;
+ 

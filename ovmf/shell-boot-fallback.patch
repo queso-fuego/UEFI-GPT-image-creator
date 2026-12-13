@@ -1,0 +1,13 @@
+diff --git a/OvmfPkg/Library/PlatformBootManagerLib/BdsPlatform.c b/OvmfPkg/Library/PlatformBootManagerLib/BdsPlatform.c
+index f294ab9..be226f9 100644
+--- a/OvmfPkg/Library/PlatformBootManagerLib/BdsPlatform.c
++++ b/OvmfPkg/Library/PlatformBootManagerLib/BdsPlatform.c
+@@ -1713,7 +1713,7 @@ PlatformBootManagerAfterConsole (
+   PlatformRegisterFvBootOption (
+     &gUefiShellFileGuid,
+     L"EFI Internal Shell",
+-    LOAD_OPTION_ACTIVE | LOAD_OPTION_CATEGORY_APP,
++    LOAD_OPTION_ACTIVE | LOAD_OPTION_CATEGORY_BOOT,
+     ShellEnabled
+     );
+ 
